@@ -292,7 +292,61 @@ def get_model(cfg):
     )
     model.eval()
     model = model.to(DEVICE)
+    _maybe_compile_for_inference(model)
     return model, config
+
+
+def _maybe_compile_for_inference(model) -> None:
+    """Optionally torch.compile the denoiser net + VAE encoder.
+
+    Triggered by BENCHMARK_TORCH_COMPILE=1. Mode comes from
+    BENCHMARK_TORCH_COMPILE_MODE (default "default"; "reduce-overhead" turns on
+    CUDA Graphs but requires static input shapes — first inference is slow as
+    it compiles, subsequent inferences at the same shape are dramatically
+    faster). Mirrors knobs that already exist elsewhere in the codebase but
+    aren't active for inference:
+      * model.net (denoiser): the model class supports a use_torch_compile
+        config flag (text2world_model.py:335) but the aloha inference config
+        doesn't set it. The denoiser is called once per denoising step, so
+        this is the largest single lever.
+      * model.tokenizer.encode (VAE encoder): mirrors the CompileTokenizer
+        training callback (compile_tokenizer.py:59), which only runs during
+        training, not on the deploy server.
+
+    Skipped: the VAE decoder. Its feat_cache pattern crashes under any
+    CUDA-Graphs mode and is unproven even under default mode.
+
+    Also applies channels-last(_3d) memory format if BENCHMARK_CHANNELS_LAST=1.
+    """
+    from cosmos_policy.experiments.robot.latency_opts import maybe_apply_channels_last
+
+    maybe_apply_channels_last(model)
+
+    if not os.environ.get("BENCHMARK_TORCH_COMPILE"):
+        return
+    mode = os.environ.get("BENCHMARK_TORCH_COMPILE_MODE", "default") or "default"
+    fullgraph = bool(os.environ.get("BENCHMARK_TORCH_COMPILE_FULLGRAPH"))
+    compile_kwargs: Dict[str, Any] = {"dynamic": False}
+    if mode and mode != "default":
+        compile_kwargs["mode"] = mode
+    if fullgraph:
+        compile_kwargs["fullgraph"] = True
+    if hasattr(model, "net") and isinstance(model.net, torch.nn.Module):
+        print(
+            f"[torch_compile] compiling model.net (denoiser, mode={mode}, "
+            f"fullgraph={fullgraph}) ...",
+            flush=True,
+        )
+        model.net = torch.compile(model.net, **compile_kwargs)
+        print("[torch_compile] model.net compiled.", flush=True)
+    tk = getattr(model, "tokenizer", None)
+    if tk is not None and hasattr(tk, "encode") and callable(tk.encode):
+        print(
+            f"[torch_compile] compiling model.tokenizer.encode (VAE encoder, mode={mode}) ...",
+            flush=True,
+        )
+        tk.encode = torch.compile(tk.encode, **compile_kwargs)
+        print("[torch_compile] model.tokenizer.encode compiled.", flush=True)
 
 
 def get_planning_model(cfg, device: str = "cuda"):
@@ -737,7 +791,15 @@ def get_future_images_from_generated_samples(
         # Undo the latent injection
         sample = undo_latent_injection(sample, orig_clean_latent_frames, INDICES_TO_REPLACE)
     # Decode the latent and unnormalize
-    generated_images = ((model.decode(sample) + 1.0) * 127.5).clamp(0, 255)  # (B, C, T, H, W), range [0, 255]
+    if os.environ.get("BENCHMARK_STAGE_TIMING"):
+        torch.cuda.synchronize()
+        _t0 = time.time()
+        _decoded = model.decode(sample)
+        torch.cuda.synchronize()
+        print(f"[stage_timing] vae_decode = {time.time() - _t0:.4f} sec", flush=True)
+        generated_images = ((_decoded + 1.0) * 127.5).clamp(0, 255)
+    else:
+        generated_images = ((model.decode(sample) + 1.0) * 127.5).clamp(0, 255)  # (B, C, T, H, W), range [0, 255]
     generated_images = (
         generated_images.permute(0, 2, 3, 4, 1).to(torch.uint8).cpu().numpy().astype(np.uint8)
     )  # (B, T, H, W, C), range [0, 255]
@@ -1137,9 +1199,21 @@ def get_action(
         if cfg.unnormalize_actions:
             actions = unnormalize_actions(actions, dataset_stats)
 
+        # Optional post-processing: Savitzky-Golay smoothing of the chunk
+        # (DreamZero "Action Chunk Smoothing"). Pure post-proc, applies to any
+        # step count.
+        from cosmos_policy.experiments.robot.latency_opts import (
+            action_only_enabled,
+            maybe_smooth_action_chunk,
+        )
+        actions = maybe_smooth_action_chunk(actions)
+
         # If generating future state and value in parallel with the actions (instead of autoregressively),
-        # extract future state and value predictions from the generated sample now
-        if generate_future_state_and_value_in_parallel:
+        # extract future state and value predictions from the generated sample now.
+        #
+        # When BENCHMARK_ACTION_ONLY=1 we skip the VAE-decode + value extraction
+        # entirely — the inner control loop only needs the action chunk.
+        if generate_future_state_and_value_in_parallel and not action_only_enabled():
             # Get indices in the generated sample to replace with the original (pre-injection) latent frames so that VAE decoding produces correct images
             if cfg.suite == "libero":
                 INDICES_TO_REPLACE = [
@@ -1190,7 +1264,7 @@ def get_action(
             for act in actions:
                 actions_list.append([act[i] for i in range(len(act))])
             actions = actions_list
-            if generate_future_state_and_value_in_parallel:
+            if generate_future_state_and_value_in_parallel and not action_only_enabled():
                 future_image_predictions_list = []
                 for i in range(batch_size):
                     future_image_predictions_i = {}
@@ -1206,7 +1280,7 @@ def get_action(
             # Single sample case
             actions = actions[0]
             actions = [actions[i] for i in range(len(actions))]
-            if generate_future_state_and_value_in_parallel:
+            if generate_future_state_and_value_in_parallel and not action_only_enabled():
                 future_image_predictions = {k: v[0] for k, v in future_image_predictions.items() if v is not None}
                 value_prediction = value_prediction[0].item()
 
@@ -1229,9 +1303,14 @@ def get_action(
             proprio=proprio,
             text_embedding=text_embedding,
         )
-        if generate_future_state_and_value_in_parallel:
+        if generate_future_state_and_value_in_parallel and not action_only_enabled():
             return_dict["future_image_predictions"] = future_image_predictions
             return_dict["value_prediction"] = value_prediction
+        elif generate_future_state_and_value_in_parallel and action_only_enabled():
+            # BENCHMARK_ACTION_ONLY: return placeholder fields so callers that
+            # always read these keys (eg. deploy.PolicyServer) don't blow up.
+            return_dict["future_image_predictions"] = {}
+            return_dict["value_prediction"] = 0.0
 
     return return_dict
 

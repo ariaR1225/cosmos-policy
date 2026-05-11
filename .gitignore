@@ -1,2 +1,39 @@
 /.cuda-name
 /build
+/.venv
+/.vscode
+/.claude
+
+# HuggingFace dataset (downloaded, not tracked)
+/ALOHA-Cosmos-Policy
+/LIBERO-Cosmos-Policy
+/data
+
+# Old benchmark scratch directories
+/benchmark_changes_backup
+/benchmark_changes_backup.tar.gz
+/benchmark_jpeg_bf16_console.log
+/benchmark_logs
+/benchmark_logs_jpeg
+/benchmark_logs_jpeg_bf16
+/benchmark_logs_stages
+/benchmark_logs_stages_bf16
+/benchmark_logs_stages_compile
+/benchmark_logs_stages_compile-reduce
+/benchmark_logs_stages_jpeg
+/benchmark_logs_stages_jpeg_bf16
+/benchmark_logs_stages_quantint8
+/latency_results.txt
+# Keep latency_results_all.txt — it's the canonical results file for OPTIMIZATIONS.md
+/latency_results_stages*.txt
+/latency_results_jpeg*.txt
+/latency_results_2026*.txt
+/_bench_all_console.log
+/benchmark_logs_all
+
+# PDFs of reference papers
+*.pdf
+
+# Python build / caches
+**/__pycache__
+*.py[cod]

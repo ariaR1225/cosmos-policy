@@ -109,6 +109,18 @@ See [ROBOCASA.md](ROBOCASA.md) for fine-tuning/evaluating on RoboCasa simulation
 
 See [ALOHA.md](ALOHA.md) for fine-tuning/evaluating on real-world ALOHA robot tasks.
 
+## Inference Latency Optimization
+
+This branch (`claude-optimization`) contains a set of DreamZero-inspired
+inference-latency optimizations for the ALOHA Cosmos-Policy server, with
+toggles for DiT output caching, the cuDNN SDPA backend, action-only
+inference (skipping future-state VAE decode), Savitzky-Golay action
+smoothing, `torch.compile(reduce-overhead)`, and `channels_last_3d`. The
+benchmark orchestrator [`benchmark_all.sh`](benchmark_all.sh) sweeps them.
+
+See [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md) for the full catalog, the
+mapping of each strategy to code, and the run recipe.
+
 ## Support
 
 If you run into any issues, please open a new GitHub issue. For critical blocking issues, please email Moo Jin Kim (moojink@cs.stanford.edu) to bring the issue to his attention.

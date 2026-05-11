@@ -22,6 +22,7 @@ to ensure it gets all the policy-specific functionality (training_step, compute_
 
 import math
 import os
+import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import attrs
@@ -618,7 +619,14 @@ class CosmosPolicyVideo2WorldModel(CosmosPolicyDiffusionModel):
             )
             x0 = previous_generated_latent.clone()
         else:
-            _, x0, _ = self.get_data_and_condition(data_batch)
+            if os.environ.get("BENCHMARK_STAGE_TIMING"):
+                torch.cuda.synchronize()
+                _t0 = time.time()
+                _, x0, _ = self.get_data_and_condition(data_batch)
+                torch.cuda.synchronize()
+                print(f"[stage_timing] vae_encode = {time.time() - _t0:.4f} sec", flush=True)
+            else:
+                _, x0, _ = self.get_data_and_condition(data_batch)
         # override condition with inference mode; num_conditional_frames used Here!
         condition = condition.set_video_condition(
             gt_frames=x0,

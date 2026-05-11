@@ -19,6 +19,8 @@ Cosmos Policy Diffusion Model - extends Text2WorldModel with policy-specific fun
 
 from __future__ import annotations
 
+import os
+import time
 from typing import Dict, Optional, Tuple
 
 import attrs
@@ -819,14 +821,43 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
 
         if sigma_max is None:
             sigma_max = self.sde.sigma_max
-        samples = self.sampler(
-            x0_fn,
-            x_sigma_max,
-            num_steps=num_steps,
-            sigma_max=sigma_max * sigma_max_variance_scale,
-            sigma_min=self.sde.sigma_min * sigma_min_variance_scale,
-            solver_option=solver_option,
+
+        # Wrap x0_fn with the DreamZero-inspired DiT velocity cache, if enabled.
+        from cosmos_policy.experiments.robot.latency_opts import (
+            maybe_sdpa_backend,
+            maybe_wrap_x0_fn_with_cache,
+            report_dit_cache,
         )
+        x0_fn_for_sampler = maybe_wrap_x0_fn_with_cache(x0_fn)
+
+        if os.environ.get("BENCHMARK_STAGE_TIMING"):
+            torch.cuda.synchronize()
+            _t0 = time.time()
+            with maybe_sdpa_backend():
+                samples = self.sampler(
+                    x0_fn_for_sampler,
+                    x_sigma_max,
+                    num_steps=num_steps,
+                    sigma_max=sigma_max * sigma_max_variance_scale,
+                    sigma_min=self.sde.sigma_min * sigma_min_variance_scale,
+                    solver_option=solver_option,
+                )
+            torch.cuda.synchronize()
+            print(
+                f"[stage_timing] denoise = {time.time() - _t0:.4f} sec (num_steps={num_steps})",
+                flush=True,
+            )
+        else:
+            with maybe_sdpa_backend():
+                samples = self.sampler(
+                    x0_fn_for_sampler,
+                    x_sigma_max,
+                    num_steps=num_steps,
+                    sigma_max=sigma_max * sigma_max_variance_scale,
+                    sigma_min=self.sde.sigma_min * sigma_min_variance_scale,
+                    solver_option=solver_option,
+                )
+        report_dit_cache(x0_fn_for_sampler, num_steps)
         if self.net.is_context_parallel_enabled:
             samples = cat_outputs_cp(samples, seq_dim=2, cp_group=self.get_context_parallel_group())
 
