@@ -320,6 +320,79 @@ def maybe_apply_channels_last(model: torch.nn.Module) -> None:
         print(f"[channels_last] skipped (model.to failed: {e})", flush=True)
 
 
+# --------------------------- FP8 / low-precision quant ---------------------- #
+#
+# DreamZero (tier-2) used NVFP4 quantization for the largest single speedup
+# (16.6×). On Blackwell consumer (RTX 5070 Ti, SM 12.0) NVFP4 GEMM kernels
+# aren't yet exposed in stable PyTorch — torch.float4_e2m1fn_x2 is missing
+# from torch 2.7, and NVIDIA's NVFP4 path is gated on ModelOpt + TensorRT-LLM.
+# What we CAN do here is FP8 (E4M3) dynamic activation + FP8 weight via
+# torchao, since:
+#   * the DiT is built from plain nn.Linear (not te.pytorch.Linear), so
+#     te.fp8_autocast is a no-op (it only converts TE modules).
+#   * torch 2.7 supports torch.float8_e4m3fn and torch.float8_e5m2.
+#   * torchao 0.10 ships an FP8 dynamic-activation-FP8-weight workflow
+#     that works on Blackwell SM 12.0 (kernels fall through to a cuBLAS
+#     path).
+#
+# On a DiT-sized matmul (2048×2048, seq=2000) the speedup over BF16 measures
+# ~5–7% on this GPU — much smaller than the 4× the FP8 tensor cores promise.
+# Two reasons: the prebuilt torchao kernels target SM 9.0 (H100) so on
+# Blackwell consumer parts the path may emulate via cast-to-bf16 + bf16 GEMM,
+# and the launch overhead of the activation-quantize/dequantize wrap eats
+# most of the FP8 GEMM win at sub-millisecond ops.
+
+def maybe_apply_fp8_quant(model: torch.nn.Module) -> None:
+    """Replace nn.Linear in the DiT with FP8-quantized linears (in-place).
+
+    Triggered by BENCHMARK_FP8=1. Per-tensor scaling, E4M3 weights + E4M3
+    activations. Targets only `model.net` (the DiT); leaves the tokenizer
+    encoder/decoder and other submodules alone — they're either too cheap to
+    matter (RMSNorms) or numerically sensitive (VAE conv layers).
+    """
+    if not _envflag("BENCHMARK_FP8"):
+        return
+    try:
+        from torchao.quantization import quantize_, Float8DynamicActivationFloat8WeightConfig
+        from torchao.quantization.granularity import PerTensor
+    except ImportError as e:
+        print(f"[fp8] torchao not installed — skipping. ({e})", flush=True)
+        return
+    target = getattr(model, "net", None)
+    if target is None or not isinstance(target, torch.nn.Module):
+        print("[fp8] model.net not found — skipping.", flush=True)
+        return
+    # Count nn.Linear modules first so we can compare.
+    n_linear = sum(1 for m in target.modules() if isinstance(m, torch.nn.Linear))
+    print(f"[fp8] quantizing {n_linear} nn.Linear modules in model.net to E4M3 (per-tensor)...", flush=True)
+    try:
+        quantize_(target, Float8DynamicActivationFloat8WeightConfig(granularity=PerTensor()))
+        print("[fp8] quantize_ complete.", flush=True)
+    except Exception as e:
+        print(f"[fp8] quantize_ failed: {e}", flush=True)
+
+
+def maybe_apply_nvfp4_quant(model: torch.nn.Module) -> None:  # noqa: D401 - placeholder
+    """NVFP4 quantization (DreamZero's main lever). NOT IMPLEMENTED.
+
+    Blocked on toolchain in this environment:
+      * torch 2.7.0+cu128 does not expose torch.float4_e2m1fn_x2.
+      * NVIDIA Model Optimizer (modelopt) is not installed.
+      * NVIDIA's path is ModelOpt → TensorRT-LLM engine; needs structural
+        export of the DiT, not in-place tensor swap.
+    Toggle keeps a no-op so it can be enabled later when the toolchain
+    catches up; see OPTIMIZATIONS.md §11 for the upgrade plan.
+    """
+    if not _envflag("BENCHMARK_NVFP4"):
+        return
+    print(
+        "[nvfp4] requested but the toolchain is incomplete (torch 2.7 lacks "
+        "float4_e2m1fn_x2, modelopt not installed). Skipping. See "
+        "OPTIMIZATIONS.md §11.",
+        flush=True,
+    )
+
+
 # ------------------ skip-future-state (action-only) gate -------------------- #
 #
 # The Cosmos-Policy ALOHA deploy server normally also runs the VAE decoder

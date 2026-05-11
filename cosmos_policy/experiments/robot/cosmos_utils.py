@@ -318,9 +318,17 @@ def _maybe_compile_for_inference(model) -> None:
 
     Also applies channels-last(_3d) memory format if BENCHMARK_CHANNELS_LAST=1.
     """
-    from cosmos_policy.experiments.robot.latency_opts import maybe_apply_channels_last
+    from cosmos_policy.experiments.robot.latency_opts import (
+        maybe_apply_channels_last,
+        maybe_apply_fp8_quant,
+        maybe_apply_nvfp4_quant,
+    )
 
     maybe_apply_channels_last(model)
+    # FP8 quant must run before torch.compile so the compiled graph captures
+    # the quantized linears, not the original BF16 ones.
+    maybe_apply_fp8_quant(model)
+    maybe_apply_nvfp4_quant(model)
 
     if not os.environ.get("BENCHMARK_TORCH_COMPILE"):
         return

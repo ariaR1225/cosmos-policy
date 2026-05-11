@@ -118,8 +118,10 @@ inference (skipping future-state VAE decode), Savitzky-Golay action
 smoothing, `torch.compile(reduce-overhead)`, and `channels_last_3d`. The
 benchmark orchestrator [`benchmark_all.sh`](benchmark_all.sh) sweeps them.
 
-See [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md) for the full catalog, the
-mapping of each strategy to code, and the run recipe.
+See [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md) for the full catalog of
+optimizations and the latency-benchmark recipe, and
+[`OPEN_LOOP_EVAL.md`](OPEN_LOOP_EVAL.md) for the companion open-loop
+quality / drift evaluation.
 
 ## Support
 

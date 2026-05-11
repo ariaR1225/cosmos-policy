@@ -29,7 +29,13 @@
 /latency_results_jpeg*.txt
 /latency_results_2026*.txt
 /_bench_all_console.log
+/_fp8_console.log
+/_fp8_results.txt
+/_fp8_logs
+/_open_loop_console.log
+/_open_loop_console2.log
 /benchmark_logs_all
+/open_loop
 
 # PDFs of reference papers
 *.pdf
