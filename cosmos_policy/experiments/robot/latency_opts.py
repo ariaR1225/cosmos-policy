@@ -5,47 +5,22 @@ observation: x0 predictions tend to be highly correlated across neighboring
 denoising steps, so we can detect when the trajectory has stabilized and
 reuse the cached x0_pred for the next step instead of running the 2B-param
 DiT again.
-
-Toggles:
-  BENCHMARK_DIT_CACHE=1           Enable DiT output caching across denoising steps.
-  BENCHMARK_DIT_CACHE_THRESHOLD   Cosine-similarity threshold for cache hit (default 0.97).
-  BENCHMARK_DIT_CACHE_WARMUP      Minimum #steps to always compute before caching (default 2).
-  BENCHMARK_DIT_CACHE_MAX_SKIP    Max consecutive steps to skip before forcing recompute (default 2).
-  BENCHMARK_DIT_CACHE_VERBOSE=1   Print per-step cache decisions.
-
-With the toggle off this file is a no-op import.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Callable, Optional
 
 import torch
 
 
-def _envflag(name: str) -> bool:
-    return bool(os.environ.get(name))
-
-
-def _envfloat(name: str, default: float) -> float:
-    val = os.environ.get(name)
-    if val is None or val == "":
-        return default
-    try:
-        return float(val)
-    except ValueError:
-        return default
-
-
-def _envint(name: str, default: int) -> int:
-    val = os.environ.get(name)
-    if val is None or val == "":
-        return default
-    try:
-        return int(val)
-    except ValueError:
-        return default
+# Tuned on RTX 5070 Ti Laptop with the ALOHA Cosmos-Policy 2B checkpoint.
+# theta=0.97 produces 4 DiT runs out of 10 denoising steps with no measurable
+# drift vs. the no-cache baseline (see OPEN_LOOP_RESULTS.md on the
+# claude-optimization branch).
+DIT_CACHE_THRESHOLD = 0.97
+DIT_CACHE_WARMUP = 2
+DIT_CACHE_MAX_SKIP = 2
 
 
 class DitCache:
@@ -59,16 +34,14 @@ class DitCache:
     def __init__(
         self,
         x0_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        threshold: float,
-        warmup_steps: int,
-        max_skip: int,
-        verbose: bool = False,
+        threshold: float = DIT_CACHE_THRESHOLD,
+        warmup_steps: int = DIT_CACHE_WARMUP,
+        max_skip: int = DIT_CACHE_MAX_SKIP,
     ):
         self._x0_fn = x0_fn
         self._threshold = float(threshold)
         self._warmup_steps = int(warmup_steps)
         self._max_skip = int(max_skip)
-        self._verbose = bool(verbose)
 
         self._prev1: Optional[torch.Tensor] = None  # most-recent COMPUTED x0
         self._prev2: Optional[torch.Tensor] = None  # x0 from the step BEFORE the most-recent computed
@@ -95,8 +68,6 @@ class DitCache:
             self._step_idx += 1
             self.dit_runs += 1
             self._skips_in_a_row = 0
-            if self._verbose:
-                print(f"[dit_cache] step={self._step_idx - 1} action=warmup_compute", flush=True)
             return x0
 
         # We approximate "next velocity will be similar to current" with
@@ -110,11 +81,6 @@ class DitCache:
                 self._step_idx += 1
                 self._skips_in_a_row += 1
                 self.dit_skips += 1
-                if self._verbose:
-                    print(
-                        f"[dit_cache] step={self._step_idx - 1} action=skip sim={sim:.4f}",
-                        flush=True,
-                    )
                 return self._prev1
 
         x0 = self._x0_fn(noise_x, sigma)
@@ -123,23 +89,14 @@ class DitCache:
         self._step_idx += 1
         self.dit_runs += 1
         self._skips_in_a_row = 0
-        if self._verbose:
-            print(f"[dit_cache] step={self._step_idx - 1} action=compute", flush=True)
         return x0
 
 
-def maybe_wrap_x0_fn_with_cache(x0_fn: Callable) -> Callable:
-    """Wrap x0_fn with DitCache iff BENCHMARK_DIT_CACHE is set; else passthrough.
-
-    The wrapper has a `._dit_cache` attribute attached to it for end-of-run reporting.
+def wrap_x0_fn_with_cache(x0_fn: Callable) -> Callable:
+    """Wrap x0_fn with DitCache. The wrapper has a `._dit_cache` attribute
+    for end-of-run reporting via report_dit_cache().
     """
-    if not _envflag("BENCHMARK_DIT_CACHE"):
-        return x0_fn
-    threshold = _envfloat("BENCHMARK_DIT_CACHE_THRESHOLD", 0.97)
-    warmup = _envint("BENCHMARK_DIT_CACHE_WARMUP", 2)
-    max_skip = _envint("BENCHMARK_DIT_CACHE_MAX_SKIP", 2)
-    verbose = _envflag("BENCHMARK_DIT_CACHE_VERBOSE")
-    cache = DitCache(x0_fn, threshold, warmup, max_skip, verbose=verbose)
+    cache = DitCache(x0_fn)
 
     def _wrapped(noise_x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
         return cache(noise_x, sigma)
@@ -149,12 +106,11 @@ def maybe_wrap_x0_fn_with_cache(x0_fn: Callable) -> Callable:
 
 
 def report_dit_cache(wrapped: Callable, num_steps: int) -> None:
-    """If `wrapped` was produced by maybe_wrap_x0_fn_with_cache, print stats."""
     cache = getattr(wrapped, "_dit_cache", None)
     if cache is None:
         return
     print(
-        f"[dit_cache] summary: total_calls={cache.calls} dit_runs={cache.dit_runs} "
+        f"[dit_cache] total_calls={cache.calls} dit_runs={cache.dit_runs} "
         f"skips={cache.dit_skips} num_steps={num_steps} "
         f"theta={cache._threshold} warmup={cache._warmup_steps} max_skip={cache._max_skip}",
         flush=True,

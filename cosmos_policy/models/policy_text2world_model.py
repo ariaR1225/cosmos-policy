@@ -821,10 +821,10 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
             sigma_max = self.sde.sigma_max
 
         from cosmos_policy.experiments.robot.latency_opts import (
-            maybe_wrap_x0_fn_with_cache,
             report_dit_cache,
+            wrap_x0_fn_with_cache,
         )
-        x0_fn_for_sampler = maybe_wrap_x0_fn_with_cache(x0_fn)
+        x0_fn_for_sampler = wrap_x0_fn_with_cache(x0_fn)
         samples = self.sampler(
             x0_fn_for_sampler,
             x_sigma_max,
